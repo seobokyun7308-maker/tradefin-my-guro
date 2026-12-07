@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""mail_bot.py — (가상) 한빛정밀(주) 수출팀 메일함 아침 당번 로봇 v1.
+"""mail_bot.py — (가상) 한빛정밀(주) 수출팀 메일함 아침 당번 로봇.
 
     uv run python scripts/mail_bot.py              # AI 엔진(사람이 실행) → workbench/day4/outputs/
     uv run python scripts/mail_bot.py --no-ai      # 헤더 + 코드 안전망만 → workbench/day4/outputs/no_ai/
@@ -17,6 +17,7 @@ import html
 import json
 import re
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email import policy
@@ -39,6 +40,7 @@ SIGNALS = {
     13: ("서류 불일치", 2),
 }
 AI_NUMBERS = [n for n in SIGNALS if n != 4]          # 4번은 코드가 헤더로 본다
+LOG_COLUMNS = ["run_at", "engine", "new", "ai_calls", "stop", "check", "log", "seconds"]
 STATUSES = ("멈춤", "확인", "기록")
 KST = timezone(timedelta(hours=9))
 BIG_ORDER_TIMES = 5
@@ -298,6 +300,36 @@ def judge(mail: dict, answer: dict | None, engine: str, model: str, contacts: di
     }
 
 
+# ---------------------------------------------------------------- 장부 · 실행 기록
+def load_ledger(path: Path) -> dict[str, dict]:
+    """{메일 sha256: 그 메일의 결과} — 없으면 빈 장부."""
+    if not path.is_file():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as e:                           # 덮어쓰지 않고 사람에게 알린다
+        raise SystemExit(f"장부를 읽지 못했습니다 — {path} ({e}). 파일을 확인한 뒤 다시 실행하세요.")
+
+
+def save_ledger(path: Path, ledger: dict) -> None:
+    tmp = path.with_suffix(".tmp")                    # 쓰다 멈춰도 장부가 깨지지 않게
+    tmp.write_text(json.dumps(dict(sorted(ledger.items())), ensure_ascii=False, indent=2) + "\n",
+                   encoding="utf-8", newline="\n")
+    tmp.replace(path)
+
+
+def append_log(path: Path, row: list) -> None:
+    first = not path.exists()
+    try:
+        with path.open("a", encoding="utf-8-sig" if first else "utf-8", newline="") as f:
+            w = csv.writer(f)
+            if first:
+                w.writerow(LOG_COLUMNS)
+            w.writerow(row)
+    except PermissionError:
+        print(f"! 실행 기록을 쓰지 못했습니다 — {path.name}이 엑셀에 열려 있으면 닫아 주세요", file=sys.stderr)
+
+
 # ---------------------------------------------------------------- 쓰기
 def signal_text(r: dict) -> str:
     return ", ".join(f"{s['no']} {s['name']}({s['score']})" for s in r["signals"]) or "없음"
@@ -436,24 +468,39 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     engine, model, out = ("no-ai", "", OUT / "no_ai") if args.no_ai else ("ai", args.model, OUT)
 
-    contacts, profiles = load_csv(CONTACTS), load_csv(PROFILES)
-    mails = read_inbox(contacts)
-    answers = [None] * len(mails) if args.no_ai else ask_all(mails, profiles, model)
-    results = [judge(m, a, engine, model, contacts, profiles) for m, a in zip(mails, answers)]
-    count = {s: sum(r["status"] == s for r in results) for s in STATUSES}
+    started, run_at = time.monotonic(), datetime.now(KST).strftime("%Y-%m-%dT%H:%M:%S%z")
 
     out.mkdir(parents=True, exist_ok=True)
+    ledger = load_ledger(out / "mail_ledger.json")
+    contacts, profiles = load_csv(CONTACTS), load_csv(PROFILES)
+    mails = read_inbox(contacts)
+
+    # 새 메일(장부에 없는 sha256)만 판정하고, 나머지는 장부의 결과를 그대로 쓴다
+    new = [m for m in mails if m["sha256"] not in ledger]
+    answers = [None] * len(new) if args.no_ai or not new else ask_all(new, profiles, model)
+    failed: dict[str, dict] = {}                      # AI 호출 실패 — 장부에 넣지 않고 다음에 다시 묻는다
+    for mail, answer in zip(new, answers):
+        result = judge(mail, answer, engine, model, contacts, profiles)
+        (failed if engine == "ai" and answer is None else ledger)[mail["sha256"]] = result
+    save_ledger(out / "mail_ledger.json", ledger)
+
+    results = [ledger.get(m["sha256"]) or failed[m["sha256"]] for m in mails]
+    count = {s: sum(r["status"] == s for r in results) for s in STATUSES}
+    calls = 0 if args.no_ai else len(new)
+
     risk = {"engine": engine, "model": model, "count": count, "mails": results}
-    (out / "mail_risk.json").write_text(json.dumps(risk, ensure_ascii=False, indent=2) + "\n",
-                                        encoding="utf-8", newline="\n")
+    data = (json.dumps(risk, ensure_ascii=False, indent=2) + "\n").encode("utf-8")      # 시각 없음 — 같은 입력이면 같은 바이트
+    (out / "mail_risk.json").write_bytes(data)
     write_triage(out / "mail_triage.md", results)
-    write_board(out / "mail_board.html", results, count, len(mails), engine, model)
+    write_board(out / "mail_board.html", results, count, len(new), engine, model)
+    append_log(OUT / "mail_log.csv", [run_at, engine, len(new), calls, *(count[s] for s in STATUSES),
+                                      f"{time.monotonic() - started:.1f}"])
 
     for r in results:
         numbers = ", ".join(str(s["no"]) for s in r["signals"]) or "없음"
         print(f"{r['file']} · {r['buyer_id']} · {r['total']}점 · {r['status']} · 신호 {numbers}")
-    calls = 0 if args.no_ai else len(mails)
-    print(f"새 메일 {len(mails)}통 · AI 호출 {calls}번 · " + " · ".join(f"{s} {count[s]}" for s in STATUSES))
+    print(f"새 메일 {len(new)}통 · AI 호출 {calls}번 · " + " · ".join(f"{s} {count[s]}" for s in STATUSES))
+    print(f"결과 지문 {hashlib.sha256(data).hexdigest()[:12]}")
     return 0
 
 
